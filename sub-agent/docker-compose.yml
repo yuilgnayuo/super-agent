@@ -1,0 +1,46 @@
+x-runtime: &runtime
+  build: .
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+  volumes:
+    - ./config/mcp_servers.json:/app/config/mcp_servers.json:ro
+    - ./workspace:/workspace
+  environment:
+    PYTHONUNBUFFERED: "1"
+    AGENT_DB_HOST: postgres
+    AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD:?Set AGENT_DB_PASSWORD}
+    AGENT_WORKERS: "0"
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    LLM_BASE_URL: ${LLM_BASE_URL:-}
+    LLM_MODEL: ${LLM_MODEL:-grok-4.7}
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_DB: agent
+      POSTGRES_PASSWORD: ${AGENT_DB_PASSWORD:?Set AGENT_DB_PASSWORD}
+    volumes:
+      - agent-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  agent-api:
+    <<: *runtime
+    ports:
+      - "127.0.0.1:8000:8000"
+    command: uvicorn agent.api.main:app --host 0.0.0.0 --port 8000
+
+  worker:
+    <<: *runtime
+    command: python -m agent.runtime.worker
+
+volumes:
+  agent-data:

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "weather": {
+      "transport": "builtin",
+      "enabled": true,
+      "timeout": 15
+    }
+  }
+}

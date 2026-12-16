@@ -1,0 +1,33 @@
+INFO:     Started server process [36436]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+✓ 已注册工具: read (文件读取)
+✓ 已注册工具: write (文件写入)
+✓ 已注册工具: web-search (实时网络搜索)
+✓ 已注册工具: web-fetch (网页内容读取)
+✓ 已注册工具: bash (Shell 命令执行)
+✓ 已注册工具: execute (代码执行)
+✓ 已注册工具: present-files (交付成果)
+✓ 已注册工具: gold-quote (黄金行情)
+✓ 已注册工具: tool-search (工具检索)
+✓ 已注册工具: read (文件读取)
+✓ 已注册工具: write (文件写入)
+✓ 已注册工具: web-search (实时网络搜索)
+✓ 已注册工具: web-fetch (网页内容读取)
+✓ 已注册工具: bash (Shell 命令执行)
+✓ 已注册工具: execute (代码执行)
+✓ 已注册工具: present-files (交付成果)
+✓ 已注册工具: gold-quote (黄金行情)
+✓ 已注册工具: tool-search (工具检索)
+INFO:     127.0.0.1:53013 - "GET / HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63017 - "POST /api/v1/sessions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63031 - "GET /api/v1/sessions/sess_96f7f9e3f40f/stream HTTP/1.1" 200 OK
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "D:\workspace\ai-workspace\super-agent\sub-agent\agent\weather_mcp_server.py", line 7, in <module>
+    from mcp.server.fastmcp import FastMCP
+  File "C:\Users\Administrator\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\mcp\server\fastmcp.py", line 16, in <module>
+    raise ModuleNotFoundError(_MESSAGE, name=__name__)
+ModuleNotFoundError: No module named 'mcp.server.fastmcp'. This is mcp 2.x, where FastMCP was renamed to MCPServer (from mcp.server.mcpserver import MCPServer) and other APIs changed; see the migration guide at https://py.sdk.modelcontextprotocol.io/v2/migration/#fastmcp-renamed-to-mcpserver or pin 'mcp<2' to keep running v1 code.
