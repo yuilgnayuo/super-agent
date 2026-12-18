@@ -357,3 +357,7 @@ MIT
 ## 贡献
 
 欢迎提交 Issue 和 Pull Request！
+
+## 第七阶段
+
+[多轮分析、跨表对照、Word / PPT / Excel 周报、MCP 服务管理、模型路由与恢复说明](docs/phase7.md)

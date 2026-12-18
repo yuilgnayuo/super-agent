@@ -73,12 +73,57 @@ class Excel(Params):
         return self
 
 
+class Compare(Params):
+    files: list[str] = Field(min_length=2, max_length=8)
+    sheets: list[str | None] = Field(default_factory=list, max_length=8)
+    group_by: str = Field(min_length=1)
+    column: str = Field(min_length=1)
+    target: str = Field(min_length=1)
+    output: str
+
+    @model_validator(mode="after")
+    def check(self):
+        sheets = self.sheets or [None] * len(self.files)
+        if (extension(self.output) != ".xlsx" or len(sheets) != len(self.files)
+                or len(set(zip(self.files, sheets))) != len(self.files)
+                or any(extension(f) not in {".csv", ".xlsx"} or (s and extension(f) != ".xlsx")
+                       for f,s in zip(self.files, sheets))):
+            raise ValueError("输入必须为不同的表，按文件顺序指定工作表，输出 xlsx")
+        return self
+
+
+class Report(Params):
+    files: list[str] = Field(min_length=1, max_length=1)
+    title: str = Field(min_length=1, max_length=24)
+    output: str
+
+    @model_validator(mode="after")
+    def check(self):
+        if extension(self.output) not in {".docx", ".pptx"} or extension(self.files[0]) != ".xlsx":
+            raise ValueError("简报使用对照表生成 Word 或 PowerPoint")
+        return self
+
+
+async def load_tables(space, params):
+    tables, sources = [], []
+    for name, sheet in zip(params.files, params.sheets or [None] * len(params.files)):
+        meta, raw = await space.load(name)
+        data = await asyncio.to_thread(decode, name, raw, sheet)
+        tables.append(data["rows"])
+        sources.append((meta["id"], data.get("sheet")))
+    if len(set(sources)) != len(sources):
+        raise ValueError("同一工作表重复")
+    return tables
+
+
 class Delivery(Params):
     files: list[str] = Field(min_length=1, max_length=20)
     summary: str = Field(min_length=1, max_length=2000)
 
 
 SPEC = {
+    "compare": (Compare, "跨表目标对照，files=[明细文件...,目标文件]，可选 sheets 按文件一一指定，group_by 公共分组列、column 明细数值列、target 目标列、output 为带概览的 xlsx。已全量分组，不需要另做 sum"),
+    "report": (Report, "从 compare 的 xlsx 生成简报，files=[对照工作簿文件名]、title 标题限24字、output 单个 docx 或 pptx。两种格式要各建一个节点"),
     "knowledge": (Params, "展示已选工作区资料的匹配片段及来源，参数为空"),
     "bash": (Directory, "只读虚拟目录，command 仅 ls、ls -la 或 pwd"),
     "read": (Read, "读取指定 file_path 文本或表格预览，可传 sheet"),
@@ -94,15 +139,16 @@ def validate(name, values):
     for filename in getattr(params, "files", []):
         extension(filename)
     if hasattr(params, "file_path"):
-        if extension(params.file_path) == ".xlsx" and name == "write":
+        if extension(params.file_path) in {".xlsx", ".docx", ".pptx"} and name == "write":
             raise ValueError("请使用 excel 生成工作簿")
     if getattr(params, "output", None):
-        extension(params.output)
+        if extension(params.output) in {".docx", ".pptx"} and name != "report":
+            raise ValueError("仅 report 可以生成简报")
     return params
 
 
 class OfficeStep(Params):
-    tool: Literal["read", "write", "execute", "excel", "present-files", "bash", "knowledge"]
+    tool: Literal["compare", "report", "read", "write", "execute", "excel", "present-files", "bash", "knowledge"]
     params: dict
 
     @model_validator(mode="after")
@@ -207,7 +253,17 @@ class OfficeTool(BaseTool):
             items = [(await ws.load(name, generated_only=True))[0] for name in p.files]
             return {"success": True, "artifacts": items, "summary": p.summary,
                     "is_final_delivery": False, "publication_status": "draft"}
-        if self.name == "write":
+        if self.name == "compare":
+            from .comparison import compare
+            name = p.output
+            body = await asyncio.to_thread(compare, await load_tables(ws, p), p)
+        elif self.name == "report":
+            from .reports import render
+            name = p.output
+            _, raw = await ws.load(p.files[0])
+            rows = (await asyncio.to_thread(decode, p.files[0], raw))["rows"]
+            body = await asyncio.to_thread(render, rows, p.title, p.files[0], extension(name))
+        elif self.name == "write":
             name, body = p.file_path, p.content.encode()
         else:
             values = {}

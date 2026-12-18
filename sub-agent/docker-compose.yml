@@ -7,6 +7,7 @@ x-runtime: &runtime
   volumes:
     - ./config/mcp_servers.json:/app/config/mcp_servers.json:ro
     - ./workspace:/workspace
+    - mcp-state:/var/lib/agent/mcp
   environment:
     PYTHONUNBUFFERED: "1"
     AGENT_DB_HOST: postgres
@@ -15,6 +16,9 @@ x-runtime: &runtime
     LLM_STREAM: ${LLM_STREAM:-0}
     TEAM_MICROUSD_PER_TOKEN: ${TEAM_MICROUSD_PER_TOKEN:-0}
     AGENT_DB_SCHEMA: ${AGENT_DB_SCHEMA:-public}
+    TEAM_MODELS: ${TEAM_MODELS:-}
+    AGENT_MCP_STATE_DIR: /var/lib/agent/mcp
+    AGENT_MCP_ADMIN_TOKEN: ${AGENT_MCP_ADMIN_TOKEN:-}
     AGENT_MCP_ALLOW: ${AGENT_MCP_ALLOW:-}
     LLM_API_KEY: ${LLM_API_KEY:-}
     LLM_BASE_URL: ${LLM_BASE_URL:-}
@@ -48,3 +52,4 @@ services:
 
 volumes:
   agent-data:
+  mcp-state:

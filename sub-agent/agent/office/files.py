@@ -120,6 +120,8 @@ async def receipt(store, wid, sid, plan_id, task_id):
 
 async def publish(store, wid, name, body, *, sid=None, owner=None, task_id=None):
     plan_id = None
+    if extension(name) in {".docx", ".pptx"} and not sid:
+        raise ValueError("仅允许平台生成的简报")
     await asyncio.to_thread(decode, name, body)
     async with store.transaction() as conn:
         if not await conn.scalar(sa.select(spaces.c.id).where(spaces.c.id == wid).with_for_update()):

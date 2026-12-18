@@ -25,6 +25,12 @@ class MCPServerConfig:
     env: dict[str, str] | None = None
 
 
+def switch_path(name):
+    if not NAME.fullmatch(name):
+        raise ValueError("服务名无效")
+    return Path(os.environ["AGENT_MCP_STATE_DIR"]) / (name + ".disabled")
+
+
 def load_mcp_servers(path: Path = CONFIG_PATH) -> dict[str, MCPServerConfig]:
     if path == CONFIG_PATH and os.getenv("AGENT_MCP_CONFIG"):
         path = Path(os.environ["AGENT_MCP_CONFIG"])
@@ -67,6 +73,11 @@ def load_mcp_servers(path: Path = CONFIG_PATH) -> dict[str, MCPServerConfig]:
         result[name] = MCPServerConfig(name, transport, enabled, timeout, command, tuple(args), url, env)
     if "weather" not in result:
         result["weather"] = MCPServerConfig("weather", "builtin")
+    if os.getenv("AGENT_MCP_STATE_DIR"):
+        from dataclasses import replace
+        for name, server in result.items():
+            if switch_path(name).exists():
+                result[name] = replace(server, enabled=False)
     return result
 
 

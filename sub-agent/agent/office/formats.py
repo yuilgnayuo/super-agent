@@ -16,7 +16,9 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import coordinate_to_tuple
 
 MAX_BYTES = 4 << 20
-MIME = {".txt": "text/plain", ".md": "text/markdown", ".json": "application/json",
+MIME = {".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".txt": "text/plain", ".md": "text/markdown", ".json": "application/json",
         ".csv": "text/csv", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
 
 
@@ -101,6 +103,12 @@ def decode(name, data, sheet=None):
     kind = extension(name)
     if not data or len(data) > MAX_BYTES:
         raise ValueError("文件为空或超过 4 MiB")
+    if kind in (".docx", ".pptx"):
+        from .reports import extract
+        try:
+            return extract(data, kind)
+        except Exception as exc:
+            raise ValueError("简报格式无效") from exc
     if kind == ".xlsx":
         try:
             return xlsx_rows(data, sheet)

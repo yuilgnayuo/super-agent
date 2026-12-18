@@ -29,8 +29,8 @@ class Role(Params):
 ROLES = {
     "connector": Role(description="调用许可清单内的 MCP 工具", tools=["mcp"]),
     "reader": Role(description="读取授权资料和文件", tools=["read", "knowledge"]),
-    "analyst": Role(description="表格清洗、汇总与合并", tools=["excel"]),
-    "writer": Role(description="沙箱计算和报告生成", tools=["execute", "write"]),
+    "analyst": Role(description="表格清洗、汇总与合并", tools=["excel", "compare"]),
+    "writer": Role(description="沙箱计算和报告生成", tools=["execute", "write", "report"]),
     "advisor": Role(description="向配置的模型提交上游结果做文本分析", tools=["analyze"]),
     "publisher": Role(description="核验并选择待发布草稿", tools=["present-files"]),
     "reviewer": Role(description="核验上游结果、文件完整性和汇总数据", tools=["review"]),
@@ -50,6 +50,8 @@ class Node(Params):
 class Team(Params):
     autonomous: bool = False
     auto_rework: bool = False
+    cross_review: bool = False
+    analysis_rounds: int = Field(1, ge=1, le=5)
     max_replans: int = Field(2, ge=0, le=4)
     mcp_tools: list[str] = Field(default_factory=list, max_length=12)
     agents: dict[Key, Role] = Field(default_factory=dict, max_length=12)
@@ -225,7 +227,7 @@ class Coordinator:
                 data.pop("content", None)
                 if not bounds.get("numeric_totals"):
                     raise ValueError("上游为不完整预览，请先使用完整数据计算节点")
-            if d.tool == "excel" and d.params["operation"] == "sum":
+            if d.tool == "compare" or (d.tool == "excel" and d.params["operation"] == "sum"):
                 data["audit"] = (await self.review([d]))["reconciliation"]
             evidence[d.task_id] = data
         payload = dict(goal=self.session.user_input, instruction=args.instruction, upstream=evidence)
@@ -233,9 +235,11 @@ class Coordinator:
             payload.update(clarification_history=self.journal.snapshot.get("answers", []),
                            review_feedback=self.journal.snapshot.get("feedback"),
                            stage="规划和澄清已完成。仅执行分析指令，依据上游结果给出最终数据。文件由平台另行交付，不评论附件和下载状态。")
+        if self.cfg.get("analysis_rounds", 1) > 1:
+            from .rounds import explore
+            return await explore(self, t, payload, parents, args.max_tokens)
         prompt = json.dumps(payload, ensure_ascii=False)
-        content, used = await budget.current.get().charge(t.task_id, prompt, args.max_tokens,
-            lambda: complete(self.cfg["model"], prompt, args.max_tokens))
+        content, used = await budget.current.get().generate("analysis", t.task_id, prompt, args.max_tokens)
         if not content or not content.strip():
             raise ValueError("模型返回空内容")
         return dict(success=True, content=content, tokens=used)
@@ -255,6 +259,12 @@ class Coordinator:
             if meta["id"] != item["id"] or not raw:
                 raise ValueError("文件版本不一致或内容为空")
             p = d.params
+            if d.tool == "compare":
+                from ..office.tools import Compare, load_tables
+                from ..office.comparison import verify
+                params = Compare(**p)
+                tables = await load_tables(self.space, params)
+                checks[d.task_id] = await asyncio.to_thread(verify, tables, raw, params)
             if d.tool == "excel" and p["operation"] == "sum":
                 tables, sources = [], []
                 for name in p["files"]:
@@ -280,7 +290,7 @@ class Coordinator:
             return await self.review(parents)
         if t.tool == "analyze":
             return await self.analyze(t, parents)
-        if t.tool in {"write", "execute", "excel"} and t.retry_count:
+        if t.tool in {"write", "execute", "excel", "compare", "report"} and t.retry_count:
             item = await receipt(self.space.store, self.space.wid, self.space.sid,
                                  self.plan.plan_id, t.task_id)
             if item:

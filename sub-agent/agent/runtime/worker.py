@@ -75,6 +75,9 @@ async def execute(store, claim, runner, registry):
     session = Session.model_validate(snap["session"])
     plans = {}
     if any(call["status"] == "reserved" for call in snap.get("budget", {}).get("calls", [])):
+        usage = snap["budget"]
+        if "deadline" in usage:
+            usage["remaining"] = max(0, usage.pop("deadline") - time.time())
         reason = "模型请求中断，用量待核对，已保留预算"
         await store.save(sid, owner, snap, "needs_review", state_event(sid, "needs_review", reason))
         return
@@ -86,7 +89,7 @@ async def execute(store, claim, runner, registry):
         for task in plan.tasks:
             if task.status != TaskStatus.RUNNING:
                 continue
-            if session.workspace and task.tool in {"write", "execute", "excel"}:
+            if session.workspace and task.tool in {"write", "execute", "excel", "compare", "report"}:
                 # Only a fenced database insert can publish an office output.
                 # A crash between publication and the result event is recoverable.
                 from ..office.files import receipt
@@ -103,7 +106,7 @@ async def execute(store, claim, runner, registry):
                             task.status = TaskStatus.FAILED
                             task.error = {"message": str(exc)}
                     continue
-            elif task.tool == "review" and snap["options"].get("team"):
+            elif task.tool in {"review", "analyze"} and snap["options"].get("team"):
                 pass
             elif task.tool not in SAFE_REPLAY:
                 reason = f"步骤 {task.task_id} 的外部操作结果未知，请核对后决定是否重新发起任务"

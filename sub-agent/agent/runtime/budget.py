@@ -1,5 +1,6 @@
 """Per-job model accounting shared by ordinary, PER and graph execution."""
 import asyncio
+import hashlib
 import json
 import os
 import time
@@ -17,6 +18,26 @@ class Limits(Params):
     timeout_seconds: float = Field(300, gt=0, le=3600)
 
 
+class Route(Params):
+    model: str = Field(pattern=r"^[a-zA-Z0-9._:/-]{1,100}$")
+    rate: int = Field(gt=0, le=1000000)
+
+
+def routes(team, default):
+    from ..library.catalog import Invalid
+    try:
+        config = json.loads(os.getenv("TEAM_MODELS") or "{}")
+        if not isinstance(config, dict) or set(config) - {"plan", "analysis", "review", "cross"}:
+            raise ValueError()
+        mapping = {k: Route.model_validate(v).model_dump() for k,v in config.items()}
+    except ValueError as exc:
+        raise Invalid("TEAM_MODELS 配置无效") from exc
+    if team.cross_review:
+        if not team.autonomous or mapping.get("cross", {}).get("model", default) == mapping.get("review", {}).get("model", default):
+            raise Invalid("交叉审查需要自主模式和两个不同的审查模型")
+    return mapping
+
+
 class BudgetError(ValueError):
     pass
 
@@ -32,7 +53,8 @@ def limits(request):
             raise ValueError()
     except ValueError as exc:
         raise Invalid("模型费率配置错误") from exc
-    return dict(**cfg.model_dump(), rate=rate, model=os.getenv("LLM_MODEL", "grok-4.7"))
+    model = os.getenv("LLM_MODEL", "grok-4.7")
+    return dict(**cfg.model_dump(), rate=rate, model=model, routes=routes(team, model) if team else {})
 
 
 class Account:
@@ -44,9 +66,31 @@ class Account:
         self.usage.setdefault("calls", [])
         self.usage.setdefault("deadline", time.time() + self.usage.pop("remaining", self.cfg["timeout_seconds"]))
 
-    async def charge(self, phase, messages, limit, call):
+    async def generate(self, role, phase, prompt, limit, step=0):
+        from . import team
+        route = self.cfg.get("routes", {}).get(role, self.cfg)
+        model = route["model"]
+        snap = self.journal.snapshot
+        # Same job, plan revision, role and input only. No shared cache across workspaces.
+        key = hashlib.sha256(json.dumps([self.journal.session.plan_id, model, role, phase,
+            prompt, limit, step], ensure_ascii=False).encode()).hexdigest()
+        cache = snap.setdefault("model_results", {})
+        if key in cache:
+            await self.journal.emit_thought_chunk("复用模型检查点",
+                dict(phase="budget", event="reused", purpose=phase, model=model, step=step))
+            return cache[key][0], 0
+        raw, cost = await self.charge(phase, prompt, limit,
+            lambda: team.complete(model, prompt, limit), route=route)
+        if isinstance(raw, str) and raw.strip() and len(raw) <= 32000:
+            cache[key] = [raw, cost]
+            await self.journal.emit_thought_chunk("保存模型检查点",
+                dict(phase="budget", event="settled", purpose=phase, model=model, step=step, tokens=cost))
+        return raw, cost
+
+    async def charge(self, phase, messages, limit, call, route=None):
         cfg, usage = self.cfg, self.usage
-        rate = cfg.get("rate", 0)
+        route = route or cfg
+        rate = route.get("rate", 0)
         reserve = len(json.dumps(messages, ensure_ascii=False, default=str).encode()) + 256 + limit
         cost = cfg.get("max_cost_microusd")
         if usage["tokens"] + reserve > cfg["max_tokens"]:
@@ -54,7 +98,7 @@ class Account:
         if cost is not None and (rate <= 0 or usage["cost_microusd"] + reserve * rate > cost):
             raise BudgetError("费用预算不足或费率未配置")
         entry = dict(phase=phase, reserved=reserve, tokens=reserve, status="reserved",
-                     model=cfg.get("model"), rate=rate)
+                     model=route.get("model"), rate=rate)
         usage["calls"].append(entry)
         usage["tokens"] += reserve
         usage["cost_microusd"] += reserve * rate

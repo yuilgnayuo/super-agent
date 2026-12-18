@@ -38,7 +38,7 @@ TRANSITIONS = {
     "running": BOUNDARY | {"pending", "running"},
     "waiting_clarification": {"pending", "cancelled"},
     "waiting_approval": {"pending", "cancelled"},
-    "needs_review": {"cancelled"},
+    "needs_review": {"cancelled", "pending"},
 }
 
 
@@ -207,6 +207,21 @@ class Store:
                 raise LeaseLost()
             return await self._commit(conn, row, snapshot, status, payload,
                                       owner if status == "running" else None)
+
+    async def resume_model(self, sid, seq):
+        async with self.transaction() as conn:
+            row = await self._row(conn, sid, lock=True)
+            snap = row["snapshot"]
+            reserved = [c for c in snap.get("budget", {}).get("calls", []) if c["status"] == "reserved"]
+            running = [t["tool"] for t in (snap.get("plan") or {}).get("tasks", []) if t["status"] == "running"]
+            if (row["status"] != "needs_review" or row["seq"] != seq or not reserved
+                    or not snap["session"].get("workspace")
+                    or not (snap["options"].get("team") or snap["options"].get("autonomy"))
+                    or "mcp" in running):
+                raise Conflict("版本失效或存在无法安全重放的外部操作")
+            for call in reserved:
+                call["status"] = "unknown"
+            await self._commit(conn, row, snap, "pending", state_event(sid, "pending", "保留中断调用预扣，从检查点恢复"))
 
     async def clarify(self, sid, question_id, answer, inputs):
         async with self.transaction() as conn:

@@ -29,6 +29,7 @@ from ..llm_client import get_llm_client
 from ..mcp_session import approved_calls, public_config, session_tools
 from ..models import Plan, PlanStatus, Session, SessionMode, SessionStatus
 from ..tools import create_default_tool_registry
+from .mcp_admin import router as admin_router
 from .market_routes import router as market_router
 from .office import router as office_router, check_workspace, protect_session
 from .library import router as library_router, identity, selected_files
@@ -67,6 +68,7 @@ app = FastAPI(
     description="支持 Plan-Execute-Reflect 架构的 AI Agent",
     version="2.0.0",
 )
+app.include_router(admin_router)
 app.include_router(market_router)
 app.include_router(office_router)
 app.include_router(library_router)
@@ -128,6 +130,19 @@ class CreateSessionRequest(BaseModel):
     max_per_rounds: int = Field(default=3, ge=1, le=10, description="最大 PER 轮次")
     enable_reflection: bool = Field(default=True, description="是否启用反思阶段")
     use_react_executor: bool = Field(default=True, description="是否使用 ReactExecutor（七步循环）")
+
+
+class ResumeRequest(BaseModel):
+    last_event_id: int = Field(gt=0, strict=True)
+    accept_reserved_cost: bool = Field(strict=True)
+
+
+@app.post("/api/v1/sessions/{session_id}/resume")
+async def resume(session_id: str, body: ResumeRequest, job=Depends(protect_session)):
+    if not body.accept_reserved_cost:
+        raise HTTPException(409, "须确认保留未知用量")
+    await app.state.store.resume_model(session_id, body.last_event_id)
+    return {"status":"pending"}
 
 
 class ApprovePlanRequest(BaseModel):

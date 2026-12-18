@@ -64,3 +64,5 @@ httpx==0.28.1
 wasmtime==51.0.0
 defusedxml>=0.7.1
 openpyxl>=3.1.5,<4
+python-docx>=1.2,<2
+python-pptx>=1.0.2,<2
