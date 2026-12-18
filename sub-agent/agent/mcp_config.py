@@ -1,6 +1,7 @@
 """Project-owned MCP server configuration. Session requests cannot define servers."""
 
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -25,6 +26,8 @@ class MCPServerConfig:
 
 
 def load_mcp_servers(path: Path = CONFIG_PATH) -> dict[str, MCPServerConfig]:
+    if path == CONFIG_PATH and os.getenv("AGENT_MCP_CONFIG"):
+        path = Path(os.environ["AGENT_MCP_CONFIG"])
     raw = json.loads(path.read_text(encoding="utf-8"))
     servers = raw.get("mcpServers")
     if not isinstance(servers, dict):
@@ -41,7 +44,7 @@ def load_mcp_servers(path: Path = CONFIG_PATH) -> dict[str, MCPServerConfig]:
             raise ValueError(f"{name}: 不支持的 MCP transport")
         if transport == "builtin" and name != "weather":
             raise ValueError("仅 weather 支持 builtin transport")
-        enabled = data.get("enabled", True)
+        enabled = data.get("enabled", True) and not data.get("disabled", False)
         timeout = data.get("timeout", 15)
         if not isinstance(enabled, bool) or type(timeout) is not int or not 1 <= timeout <= 60:
             raise ValueError(f"{name}: enabled/timeout 不合法")

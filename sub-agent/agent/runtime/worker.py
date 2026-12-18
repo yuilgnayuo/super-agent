@@ -1,6 +1,8 @@
 """Run the same worker inside FastAPI or as a standalone PostgreSQL consumer."""
 import asyncio
 import json
+import time
+from .budget import run_metered
 import logging
 from datetime import datetime, timezone
 
@@ -50,6 +52,11 @@ class Journal(SSEStreamer):
                 }
             self.snapshot["session"] = session.model_dump(mode="json")
             status = session.status.value if final else "running"
+            if final and "budget" in self.snapshot:
+                usage = self.snapshot["budget"]
+                if status in {"waiting_approval", "waiting_clarification"} and "deadline" in usage:
+                    usage["remaining"] = max(0, usage.pop("deadline") - time.time())
+                payload["data"]["budget"] = usage
             if final:
                 payload["data"]["status"] = status
             # Freeze nested results before other parallel steps mutate them.
@@ -67,6 +74,10 @@ async def execute(store, claim, runner, registry):
     sid, owner, snap = claim
     session = Session.model_validate(snap["session"])
     plans = {}
+    if any(call["status"] == "reserved" for call in snap.get("budget", {}).get("calls", [])):
+        reason = "模型请求中断，用量待核对，已保留预算"
+        await store.save(sid, owner, snap, "needs_review", state_event(sid, "needs_review", reason))
+        return
     if snap["plan"]:
         plan = Plan.model_validate(snap["plan"])
         if plan.session_id != sid or plan.plan_id != session.plan_id:
@@ -109,7 +120,7 @@ async def execute(store, claim, runner, registry):
         if snap["rounds"]:
             per.restore(snap["rounds"], snap["seen"])
     journal = Journal(store, owner, snap, session, per, plans)
-    await runner(session, journal, run_plans=plans, run_per={sid: per})
+    await run_metered(journal, lambda: runner(session, journal, run_plans=plans, run_per={sid: per}))
 
 
 async def supervise(store, claim, runner, registry):

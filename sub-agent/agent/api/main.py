@@ -38,6 +38,8 @@ from ..office.tools import OfficeStep, Workspace, action_plan, scoped_registry, 
 
 from ..runtime.store import BOUNDARY, Store, Conflict, Missing, database_url
 from ..runtime.worker import consume
+from ..runtime.budget import Limits, limits
+from ..runtime import planning, bridge
 from ..runtime.team import Team, Coordinator, ROLES, prepare, build_plan
 
 
@@ -107,6 +109,7 @@ def _runtime_capabilities() -> Dict[str, str]:
 
 class CreateSessionRequest(BaseModel):
     team: Team | None = None
+    budget: Limits | None = None
     user_input: str = Field(..., min_length=1)
     mode: Optional[SessionMode] = None
     context: Dict[str, Any] = Field(default_factory=dict)
@@ -186,7 +189,7 @@ async def create_session(request: CreateSessionRequest, http: Request):
         raise Invalid("显式 steps 不能与技能参数或知识库选择混用")
     if request.workspace_id:
         if request.config.get("enabledMcpServers"):
-            raise HTTPException(422, "工作区任务不可启用 MCP 连接")
+            raise HTTPException(422, "工作区 MCP 请使用 team.mcp_tools 指定授权工具")
         store = await check_workspace(http, request.workspace_id)
         inputs = await selected_files(store, request.workspace_id, request.input_ids)
         scope = identity(http)
@@ -208,11 +211,28 @@ async def create_session(request: CreateSessionRequest, http: Request):
     )
     options = request.model_dump(include={
         "enable_per", "max_per_rounds", "enable_reflection", "use_react_executor"})
-    options.update(inputs=inputs, steps=actions, reuse=reuse)
+    options.update(inputs=inputs, steps=actions, reuse=reuse, limits=limits(request))
     if request.team:
-        config = prepare(request.team, actions, inputs, reuse)
-        build_plan(session, config, inputs)
-        options.update(team=config, enable_per=False, enable_reflection=False)
+        team = request.team
+        if request.budget:
+            if request.budget.max_cost_microusd is None:
+                raise Invalid("团队预算需要费用限额")
+            team = team.model_copy(update=request.budget.model_dump())
+        if team.autonomous:
+            if team.nodes or not team.max_tokens or not team.max_cost_microusd or options["limits"]["rate"] <= 0:
+                raise Invalid("自主规划需要非零预算及费率，不允许预设节点")
+            options["autonomy"] = team.model_dump()
+            options["steps"] = []
+        else:
+            config = prepare(team, actions, inputs, reuse)
+            build_plan(session, config, inputs)
+            try:
+                tools, config["catalog"] = await bridge.discover(team.mcp_tools)
+                bridge.validate_calls(config, tools)
+            except ValueError as exc:
+                raise Invalid("MCP 工具或参数未授权") from exc
+            options["team"] = config
+        options.update(enable_per=False, enable_reflection=False)
     if actions:
         # Explicit, ordered actions are deterministic and never sent to a model.
         options["enable_reflection"] = False
@@ -235,7 +255,24 @@ async def create_session(request: CreateSessionRequest, http: Request):
 @app.get("/api/v1/sessions/{session_id}", dependencies=[Depends(protect_session)])
 async def get_session(session_id: str):
     row = await app.state.store.get(session_id)
-    return {**row["snapshot"]["session"], "last_event_id": row["seq"]}
+    return {**row["snapshot"]["session"], "last_event_id": row["seq"],
+            "budget": row["snapshot"].get("budget")}
+
+
+class Clarification(BaseModel):
+    question_id: str
+    answer: str = Field(min_length=1, max_length=2000)
+    input_ids: list[str] = Field(default_factory=list, max_length=8)
+
+
+@app.post("/api/v1/sessions/{session_id}/clarify")
+async def clarify(session_id: str, body: Clarification, job=Depends(protect_session)):
+    wid = job["snapshot"]["session"].get("workspace")
+    if not wid:
+        raise Invalid("仅支持工作区澄清")
+    extra = await selected_files(app.state.store, wid, body.input_ids)
+    await app.state.store.clarify(session_id, body.question_id, body.answer, extra)
+    return {"session_id": session_id, "status": "pending"}
 
 
 async def run_session(session: Session, streamer: SSEStreamer, *,
@@ -270,6 +307,12 @@ async def run_session(session: Session, streamer: SSEStreamer, *,
                 )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+        if session.workspace and streamer.snapshot["options"].get("autonomy"):
+            current_plan = local_plans.get(session.plan_id)
+            repair = streamer.snapshot.get("repair")
+            if not current_plan or repair:
+                return await planning.plan_graph(streamer, workspace, current_plan, repair)
 
         # 意图识别
         await streamer.emit_thought_chunk("🔍 正在分析用户意图...")
@@ -549,7 +592,9 @@ async def run_session(session: Session, streamer: SSEStreamer, *,
         # 生成最终答案
         await streamer.emit_thought_chunk("📝 正在生成最终答案...")
 
-        artifacts = await workspace.outputs() if session.workspace else []
+        from ..office.files import delivery
+        artifacts = (delivery(final_plan.tasks, await workspace.outputs())
+                     if session.workspace and result["status"] in {"success", "completed"} else [])
         if session.workspace:
             session.result = {"artifacts": artifacts, "skill": reuse.get("skill"),
                               "sources": reuse.get("sources", [])}

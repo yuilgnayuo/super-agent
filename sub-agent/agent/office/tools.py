@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..models import Plan, Task, RiskLevel
 from ..tools import BaseTool, ToolMetadata, ToolRegistry, ToolSearchTool
+from .audit import coverage
 from .files import fetch, listing, publish
 from .formats import aggregate, decode, extension, preview, workbook
 from .sandbox import run_python
@@ -141,14 +142,14 @@ class Workspace:
             self.allowed = {t["task_id"]: signature(t["tool"], t["params"]) for t in plan["tasks"]}
 
     async def outputs(self):
-        return await listing(self.store, self.wid, sid=self.sid) if self.wid else []
+        return await listing(self.store, self.wid, sid=self.sid, internal_sid=self.sid) if self.wid else []
 
     async def load(self, name, generated_only=False):
         outputs = {item["name"]: item["id"] for item in await self.outputs()}
         fid = outputs.get(name) or (None if generated_only else self.inputs.get(name))
         if not fid:
             raise ValueError("文件未授权或尚未生成")
-        return await fetch(self.store, self.wid, fid)
+        return await fetch(self.store, self.wid, fid, internal_sid=self.sid)
 
     async def save(self, name, body, task_id):
         if name in self.inputs:
@@ -197,13 +198,15 @@ class OfficeTool(BaseTool):
             return {"success": True, "content": text or "知识库没有匹配的资料。"}
         if self.name == "read" or (self.name == "excel" and p.operation == "preview"):
             name = p.file_path if self.name == "read" else p.files[0]
-            _, body = await ws.load(name)
+            meta, body = await ws.load(name)
             view = await asyncio.to_thread(preview, name, body, p.sheet)
-            return {"success": True, "content": view.get("text", view)}
+            bounds = await asyncio.to_thread(coverage, name, body, p.sheet, view)
+            return {"success": True, "content": view.get("text", view),
+                    "coverage": dict(bounds, file=name, digest=meta["digest"])}
         if self.name == "present-files":
             items = [(await ws.load(name, generated_only=True))[0] for name in p.files]
             return {"success": True, "artifacts": items, "summary": p.summary,
-                    "is_final_delivery": True}
+                    "is_final_delivery": False, "publication_status": "draft"}
         if self.name == "write":
             name, body = p.file_path, p.content.encode()
         else:

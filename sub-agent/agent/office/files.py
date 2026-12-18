@@ -56,8 +56,37 @@ async def authorized(store, wid, auth):
     return bool(expected and secrets.compare_digest(expected, digest(auth[7:].encode())))
 
 
-async def listing(store, wid, sid=None, ids=None, offset=0, limit=100):
-    query = sa.select(*INFO).where(files.c.workspace == wid)
+releases = sa.Table("agent_releases", metadata,
+    sa.Column("artifact_id", sa.String(40), primary_key=True),
+    sa.Column("job_id", sa.String(64), nullable=False, index=True))
+
+
+def visible(internal_sid):
+    return sa.or_(files.c.session_id.is_(None), files.c.session_id == internal_sid,
+                  files.c.id.in_(sa.select(releases.c.artifact_id)))
+
+
+def delivery(tasks, outputs):
+    selected = [t for t in tasks if t.tool == "present-files"]
+    if not selected:
+        return outputs
+    ids = {a["id"] for t in selected for a in (t.result or {}).get("artifacts", [])}
+    return [a for a in outputs if a["id"] in ids]
+
+
+async def release(conn, sid, snapshot):
+    result = snapshot["session"].get("result") or {}
+    ids = {a["id"] for a in result.get("artifacts", [])}
+    if ids:
+        rows = await conn.scalars(sa.select(files.c.id).where(files.c.session_id == sid,
+            files.c.workspace == snapshot["session"]["workspace"], files.c.id.in_(ids)))
+        if set(rows) != ids:
+            raise Conflict("交付文件不属于该会话")
+        await conn.execute(releases.insert(), [{"artifact_id": fid, "job_id": sid} for fid in ids])
+
+
+async def listing(store, wid, sid=None, ids=None, offset=0, limit=100, *, internal_sid=None):
+    query = sa.select(*INFO).where(files.c.workspace == wid, visible(internal_sid))
     if sid:
         query = query.where(files.c.session_id == sid)
     if ids is not None:
@@ -68,10 +97,10 @@ async def listing(store, wid, sid=None, ids=None, offset=0, limit=100):
         return [describe(item) for item in rows]
 
 
-async def fetch(store, wid, fid):
+async def fetch(store, wid, fid, *, internal_sid=None):
     async with store.transaction() as conn:
         row = (await conn.execute(sa.select(files).where(
-            files.c.workspace == wid, files.c.id == fid))).mappings().first()
+            files.c.workspace == wid, files.c.id == fid, visible(internal_sid)))).mappings().first()
     if not row:
         raise Missing(fid)
     if digest(row["body"]) != row["digest"] or len(row["body"]) != row["size"]:
@@ -85,7 +114,7 @@ async def receipt(store, wid, sid, plan_id, task_id):
             files.c.workspace == wid, files.c.session_id == sid,
             files.c.plan_id == plan_id, files.c.task_id == task_id))
     if fid:
-        meta, _ = await fetch(store, wid, fid)
+        meta, _ = await fetch(store, wid, fid, internal_sid=sid)
         return meta
 
 

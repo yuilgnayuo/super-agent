@@ -12,8 +12,10 @@ from ..core.executor import ordered_tasks, verify_result
 from ..model_stream import Completion, stream_options
 from ..library.catalog import Invalid
 from ..models import Task, TaskStatus, RiskLevel, SessionStatus, PlanStatus, ExecutionStrategy
-from ..office.files import receipt
-from ..office.formats import decode, aggregate
+from ..office.files import receipt, delivery
+from ..office.audit import reconcile
+from . import bridge, budget
+from ..office.formats import decode
 from ..office.tools import OfficeStep, Params, action_plan
 
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,47}$")]
@@ -25,18 +27,19 @@ class Role(Params):
 
 
 ROLES = {
+    "connector": Role(description="调用许可清单内的 MCP 工具", tools=["mcp"]),
     "reader": Role(description="读取授权资料和文件", tools=["read", "knowledge"]),
     "analyst": Role(description="表格清洗、汇总与合并", tools=["excel"]),
     "writer": Role(description="沙箱计算和报告生成", tools=["execute", "write"]),
     "advisor": Role(description="向配置的模型提交上游结果做文本分析", tools=["analyze"]),
-    "publisher": Role(description="交付已生成文件", tools=["present-files"]),
+    "publisher": Role(description="核验并选择待发布草稿", tools=["present-files"]),
     "reviewer": Role(description="核验上游结果、文件完整性和汇总数据", tools=["review"]),
 }
 
 
 class Node(Params):
     id: Key
-    agent: Key
+    agent: Key | None = None
     tool: Key
     params: dict = Field(default_factory=dict)
     dependencies: list[Key] = Field(default_factory=list, max_length=32)
@@ -45,6 +48,10 @@ class Node(Params):
 
 
 class Team(Params):
+    autonomous: bool = False
+    auto_rework: bool = False
+    max_replans: int = Field(2, ge=0, le=4)
+    mcp_tools: list[str] = Field(default_factory=list, max_length=12)
     agents: dict[Key, Role] = Field(default_factory=dict, max_length=12)
     nodes: list[Node] = Field(default_factory=list, max_length=32)
     parallelism: int = Field(4, ge=1, le=8)
@@ -90,12 +97,17 @@ def prepare(team, steps, inputs, reuse):
     nodes = team.nodes or automatic(steps, inputs, reuse.get("sources"))
     outputs = {}
     for n in nodes:
+        if not n.agent:
+            n.agent = next((key for key, role in roles.items() if n.tool in role.tools), None)
         if len(set(n.dependencies)) != len(n.dependencies):
             raise Invalid("依赖不可重复")
         if n.agent not in roles or n.tool not in roles[n.agent].tools:
             raise Invalid(f"{n.id} 角色无此能力")
         try:
-            if n.tool == "review":
+            if n.tool == "mcp":
+                bridge.Invocation(**n.params)
+                n.retries = 0
+            elif n.tool == "review":
                 if n.params or not n.dependencies:
                     raise Invalid("审查需要依赖且不接受参数")
             elif n.tool == "analyze":
@@ -115,7 +127,7 @@ def prepare(team, steps, inputs, reuse):
                       dependencies=[n.id for n in nodes]))
     config = team.model_dump()
     config.update(nodes=[n.model_dump() for n in nodes], agents={k: v.model_dump() for k, v in roles.items()})
-    if any(n.tool == "analyze" for n in nodes):
+    if team.autonomous or any(n.tool == "analyze" for n in nodes):
         try:
             config.update(model=os.getenv("LLM_MODEL", "grok-4.7"),
                           rate=int(os.getenv("TEAM_MICROUSD_PER_TOKEN", "0")))
@@ -158,6 +170,8 @@ def build_plan(session, config, inputs):
             outputs[p["output"]] = t.task_id
     if "model" in config:
         plan.risks.append("模型将接收任务目标和直接上游结果，可能包含文件内容")
+    if any(t.tool == "mcp" for t in plan.tasks):
+        plan.risks.append("MCP 会向指定服务发送已列明参数，执行中断需人工核对")
     return plan
 
 
@@ -165,8 +179,7 @@ def now():
     return datetime.now(timezone.utc)
 
 
-class BudgetError(ValueError):
-    pass
+BudgetError = budget.BudgetError
 
 
 async def complete(model, prompt, limit):
@@ -204,33 +217,31 @@ class Coordinator:
 
     async def analyze(self, t, parents):
         args = Analysis(**t.params)
-        prompt = json.dumps(dict(goal=self.session.user_input, instruction=args.instruction,
-                                 upstream={d.task_id: d.result for d in parents}), ensure_ascii=False)
-        # Reserve before yielding. Unknown usage (including lost replies) stays charged.
-        reserve = len(prompt.encode()) + 256 + args.max_tokens
-        rate = self.cfg["rate"]
-        if self.usage["tokens"] + reserve > self.cfg["max_tokens"]:
-            raise BudgetError("Token 预算不足")
-        if self.usage["cost_microusd"] + reserve * rate > self.cfg["max_cost_microusd"]:
-            raise BudgetError("模型费用预算不足")
-        self.usage["tokens"] += reserve
-        self.usage["cost_microusd"] += reserve * rate
-        await self.emit(t, "reserved", reserved=reserve)
-        try:
-            content, used = await complete(self.cfg["model"], prompt, args.max_tokens)
-        except Exception as exc:
-            raise RuntimeError("模型服务不可用") from exc
-        if isinstance(used, int) and used > 0:
-            self.usage["tokens"] += used - reserve
-            self.usage["cost_microusd"] += (used - reserve) * rate
-            if used > reserve:
-                raise BudgetError("实际用量超出预留")
+        evidence = {}
+        for d in parents:
+            data = d.result.copy()
+            bounds = data.get("coverage", {})
+            if bounds.get("truncated"):
+                data.pop("content", None)
+                if not bounds.get("numeric_totals"):
+                    raise ValueError("上游为不完整预览，请先使用完整数据计算节点")
+            if d.tool == "excel" and d.params["operation"] == "sum":
+                data["audit"] = (await self.review([d]))["reconciliation"]
+            evidence[d.task_id] = data
+        payload = dict(goal=self.session.user_input, instruction=args.instruction, upstream=evidence)
+        if self.cfg.get("autonomous"):
+            payload.update(clarification_history=self.journal.snapshot.get("answers", []),
+                           review_feedback=self.journal.snapshot.get("feedback"),
+                           stage="规划和澄清已完成。仅执行分析指令，依据上游结果给出最终数据。文件由平台另行交付，不评论附件和下载状态。")
+        prompt = json.dumps(payload, ensure_ascii=False)
+        content, used = await budget.current.get().charge(t.task_id, prompt, args.max_tokens,
+            lambda: complete(self.cfg["model"], prompt, args.max_tokens))
         if not content or not content.strip():
             raise ValueError("模型返回空内容")
-        return dict(success=True, content=content, tokens=used or reserve)
+        return dict(success=True, content=content, tokens=used)
 
     async def review(self, parents):
-        warnings = []
+        warnings, checks = [], {}
         for d in parents:
             verify_result(d, d.result)
             item = d.result.get("artifact")
@@ -245,21 +256,26 @@ class Coordinator:
                 raise ValueError("文件版本不一致或内容为空")
             p = d.params
             if d.tool == "excel" and p["operation"] == "sum":
-                tables = []
+                tables, sources = [], []
                 for name in p["files"]:
-                    _, body = await self.space.load(name)
+                    source, body = await self.space.load(name)
                     tables.append((await asyncio.to_thread(decode, name, body, p.get("sheet")))["rows"])
-                rules = {k: p[k] for k in ("include_refunds", "deduplicate_by", "exclude_groups",
-                                          "required_columns") if k in p}
-                expected = await asyncio.to_thread(aggregate, tables, p["group_by"], p["column"], **rules)
+                    sources.append(dict(name=name, digest=source["digest"], source_data_rows=len(tables[-1])-1))
                 actual = (await asyncio.to_thread(decode, item["name"], raw))["rows"]
-                if actual != expected:
-                    raise ValueError("汇总与源表复核不一致")
+                checks[d.task_id] = await asyncio.to_thread(reconcile, tables, actual, p)
+                checks[d.task_id].update(sources=sources, output_digest=item["digest"],
+                    output_groups=actual[1:101], output_group_count=len(actual)-1,
+                    scope="rows 为全部源文件数据行数，不含表头。输出每组一行，回读汇总表行数含表头。")
                 warnings.extend(f"{label} 净额为负" for label, amount in actual[1:] if amount < 0)
-        return dict(success=True, checked=[d.task_id for d in parents], warnings=warnings[:50])
+        return dict(success=True, checked=[d.task_id for d in parents], warnings=warnings[:50], reconciliation=checks)
 
     async def invoke(self, t):
         parents = [self.tasks[key] for key in t.dependencies]
+        if t.tool == "mcp":
+            from ..office.tools import signature
+            if self.space.allowed.get(t.task_id) != signature(t.tool, t.params):
+                raise PermissionError("MCP 调用与批准参数不一致")
+            return await bridge.invoke(t, self.cfg)
         if t.tool == "review":
             return await self.review(parents)
         if t.tool == "analyze":
@@ -321,6 +337,22 @@ class Coordinator:
                 future.cancel()
             await asyncio.gather(*active, return_exceptions=True)
 
+    async def rework(self, verdict):
+        """Only an approved leaf analysis may be repeated without graph changes."""
+        from .planning import assess
+        snap = self.journal.snapshot
+        candidates = [t for t in self.tasks.values() if t.tool == "analyze" and not any(
+            t.task_id in child.dependencies and child.tool not in {"review", "present-files"} for child in self.tasks.values())]
+        if len(candidates) != 1 or snap.get("feedback"):
+            return verdict
+        t = candidates[0]
+        snap["feedback"] = verdict["reason"]
+        await self.emit(t, "rework", verdict=verdict)
+        await self.execute(t)
+        if t.status != TaskStatus.COMPLETED:
+            return verdict
+        return await assess(self)
+
     async def run(self):
         self.plan.status = PlanStatus.EXECUTING
         try:
@@ -335,6 +367,25 @@ class Coordinator:
         else:
             status = (SessionStatus.COMPLETED if self.tasks["final_review"].status == TaskStatus.COMPLETED
                       else SessionStatus.FAILED)
+        if self.cfg.get("autonomous") and status != SessionStatus.TIMEOUT:
+            from .planning import assess, plan_graph
+            history = self.journal.snapshot["revisions"]
+            failures = {t.task_id: t.error for t in self.tasks.values() if t.error}
+            if not failures and status == SessionStatus.COMPLETED:
+                verdict = await assess(self)
+                if not verdict["passed"] and self.cfg.get("auto_rework"):
+                    verdict = await self.rework(verdict)
+                self.tasks["final_review"].result["semantic"] = verdict
+                await self.emit(self.tasks["final_review"], "semantic_review", verdict=verdict)
+                if not verdict["passed"]:
+                    failures["semantic_review"] = verdict["reason"]
+                    self.tasks["final_review"].status = TaskStatus.FAILED
+                    self.tasks["final_review"].error = {"message": verdict["reason"]}
+                    status = SessionStatus.FAILED
+            if (failures and len(history) <= self.cfg["max_replans"]
+                    and not any(t.tool == "mcp" and t.status == TaskStatus.FAILED for t in self.tasks.values())
+                    and "预算" not in str(failures)):
+                return await plan_graph(self.journal, self.space, self.plan, failures)
         ok = status == SessionStatus.COMPLETED
         self.plan.status = PlanStatus.COMPLETED if ok else PlanStatus.FAILED
         self.session.status, self.session.completed_at = status, now()
@@ -343,6 +394,7 @@ class Coordinator:
                                    retries=t.retry_count, error=t.error, result=t.result)
                    for t in self.tasks.values()}
         outputs = [t.result["artifact"] for t in self.tasks.values() if ok and t.result and "artifact" in t.result]
+        outputs = delivery(self.tasks.values(), outputs)
         reuse = self.journal.snapshot["options"]["reuse"]
         self.session.result = dict(nodes=results, budget=self.usage, artifacts=outputs,
                                    sources=reuse.get("sources", []), skill=reuse.get("skill"))

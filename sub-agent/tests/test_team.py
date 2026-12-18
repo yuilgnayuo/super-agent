@@ -39,6 +39,10 @@ async def test_department_report(client, monkeypatch):
     data = done["result"]
     assert data["nodes"]["audit"]["status"] == "completed"
     assert data["budget"]["tokens"] == 0
+    proof = data["nodes"]["final_review"]["result"]["reconciliation"]["step_0"]
+    assert sum(f["source_data_rows"] for f in proof["sources"]) == proof["rows"] == 10
+    assert proof["output_group_count"] == 2
+    assert proof["included"] + proof["excluded"] + proof["duplicates"] == 10
     md = next(a for a in data["artifacts"] if a["name"].endswith(".md"))
     report = (await c.get(md["preview_url"])).json()["text"]
     assert "160.00" in report and "制度" in report

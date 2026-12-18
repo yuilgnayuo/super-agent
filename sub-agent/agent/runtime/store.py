@@ -1,6 +1,7 @@
 """Transactional job snapshots and ordered events. No external broker required."""
 import asyncio
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -31,10 +32,11 @@ events = sa.Table(
 )
 
 TERMINAL = {"failed", "completed", "cancelled", "partial_success", "timeout"}
-BOUNDARY = TERMINAL | {"waiting_approval", "needs_review"}
+BOUNDARY = TERMINAL | {"waiting_clarification", "waiting_approval", "needs_review"}
 TRANSITIONS = {
     "pending": {"running", "cancelled"},
     "running": BOUNDARY | {"pending", "running"},
+    "waiting_clarification": {"pending", "cancelled"},
     "waiting_approval": {"pending", "cancelled"},
     "needs_review": {"cancelled"},
 }
@@ -73,7 +75,13 @@ def state_event(sid, status, reason):
 
 class Store:
     def __init__(self, url, lease=30):
-        self.engine = create_async_engine(url, pool_pre_ping=True, hide_parameters=True)
+        schema = os.getenv("AGENT_DB_SCHEMA")
+        args = {}
+        if schema and sa.engine.make_url(url).get_backend_name() == "postgresql":
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", schema):
+                raise ValueError("Invalid AGENT_DB_SCHEMA")
+            args["server_settings"] = {"search_path": f'"{schema}"'}
+        self.engine = create_async_engine(url, pool_pre_ping=True, hide_parameters=True, connect_args=args)
         self.pg = self.engine.dialect.name == "postgresql"
         self.lease = lease
         self._local = asyncio.Lock()
@@ -96,7 +104,13 @@ class Store:
         async with self.transaction() as conn:
             if self.pg:
                 await conn.execute(sa.text("SELECT pg_advisory_xact_lock(75248361)"))
+            first = not await conn.run_sync(lambda sync: sa.inspect(sync).has_table("agent_releases"))
             await conn.run_sync(metadata.create_all)
+            if first:
+                for sid, snap in await conn.execute(sa.select(jobs.c.id, jobs.c.snapshot).where(
+                        jobs.c.status == "completed", jobs.c.id.in_(sa.select(files.files.c.session_id)))):
+                    if snap["session"].get("workspace"):
+                        await files.release(conn, sid, snap)
 
     async def close(self):
         await self.engine.dispose()
@@ -146,6 +160,9 @@ class Store:
     async def _commit(self, conn, row, snapshot, status, payload, owner=None):
         if status not in TRANSITIONS.get(row["status"], set()):
             raise Conflict("当前状态不允许该操作")
+        if status == "completed" and snapshot["session"].get("workspace"):
+            from ..office.files import release
+            await release(conn, row["id"], snapshot)
         seq = row["seq"] + 1
         sid = row["id"]
         snapshot["session"]["status"] = status
@@ -190,6 +207,20 @@ class Store:
                 raise LeaseLost()
             return await self._commit(conn, row, snapshot, status, payload,
                                       owner if status == "running" else None)
+
+    async def clarify(self, sid, question_id, answer, inputs):
+        async with self.transaction() as conn:
+            row = await self._row(conn, sid, lock=True)
+            snap = row["snapshot"]
+            if row["status"] != "waiting_clarification" or snap["question"]["id"] != question_id:
+                raise Conflict("澄清已处理或版本失效")
+            previous = snap["options"]["inputs"]
+            if previous.keys() & inputs.keys() or len(previous) + len(inputs) > 8:
+                raise Conflict("补充文件重名或数量超限")
+            previous.update(inputs)
+            snap.setdefault("answers", []).append(dict(question=snap.pop("question"), answer=answer))
+            snap["session"]["result"] = None
+            await self._commit(conn, row, snap, "pending", state_event(sid, "pending", "已补充材料"))
 
     async def control(self, sid, action, plan_id=None):
         async with self.transaction() as conn:

@@ -1,3 +1,7 @@
+## 第六阶段 · 自主规划、MCP 和成果发布
+
+通过 `team.autonomous` 启用模型拆解与独立复核。支持带附件的澄清、版本化重规划、已完成节点复用、完整数据核对、任务级预算和发布清单。配置、接口与兼容说明见 [第六阶段手册](docs/phase6.md)。
+
 ## 真实 GPT 网关验证
 
 在 sub-agent 目录运行 `python -m examples.gpt_gateway verify`，按提示输入密钥即可使用合成数据进行真实调用。启动服务、独立 Worker 与费用配置见 [GPT 网关接入](docs/gpt.md)。

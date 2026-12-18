@@ -66,7 +66,7 @@ async def test_excel_python_delivery(office):
     url, state = await submit(http, wid, steps, [a["id"], b["id"]])
     assert state["status"] == "completed", state
     items = {x["name"]: x for x in (await http.get(url + "/artifacts")).json()}
-    assert len(items) == 3 and len(state["result"]["artifacts"]) == 3
+    assert set(items) == {"汇总.xlsx", "周报.md"} and len(state["result"]["artifacts"]) == 2
     report = items["周报.md"]
     assert (await http.get(report["preview_url"])).json()["text"].strip() == "合计 160"
     xlsx = items["汇总.xlsx"]
@@ -78,7 +78,7 @@ async def test_excel_python_delivery(office):
     book = load_workbook(io.BytesIO(download.content))
     assert list(book.active.values) == [("区域", "销售额"), ("华东", 80), ("华南", 80)]
     assert (await http.get(url + "/stream")).status_code == 200
-    assert len((await http.get(url + "/artifacts")).json()) == 3
+    assert len((await http.get(url + "/artifacts")).json()) == 2
 
 
 @pytest.mark.asyncio

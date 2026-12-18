@@ -21,6 +21,7 @@ class SessionStatus(str, Enum):
     """会话状态"""
     PENDING = "pending"           # 等待处理
     RUNNING = "running"           # 运行中
+    WAITING_CLARIFICATION = "waiting_clarification"
     WAITING_APPROVAL = "waiting_approval"  # 等待批准（Plan模式）
     NEEDS_REVIEW = "needs_review"
     PARTIAL = "partial_success"
