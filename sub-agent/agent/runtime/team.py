@@ -14,7 +14,7 @@ from ..library.catalog import Invalid
 from ..models import Task, TaskStatus, RiskLevel, SessionStatus, PlanStatus, ExecutionStrategy
 from ..office.files import receipt, delivery
 from ..office.audit import reconcile
-from . import bridge, budget
+from . import bridge, budget, loop
 from ..office.formats import decode
 from ..office.tools import OfficeStep, Params, action_plan
 
@@ -49,6 +49,8 @@ class Node(Params):
 
 class Team(Params):
     autonomous: bool = False
+    closed_loop: bool = False
+    tiered_approval: bool = False
     auto_rework: bool = False
     cross_review: bool = False
     analysis_rounds: int = Field(1, ge=1, le=5)
@@ -174,6 +176,7 @@ def build_plan(session, config, inputs):
         plan.risks.append("模型将接收任务目标和直接上游结果，可能包含文件内容")
     if any(t.tool == "mcp" for t in plan.tasks):
         plan.risks.append("MCP 会向指定服务发送已列明参数，执行中断需人工核对")
+    loop.grade(plan, config)
     return plan
 
 
@@ -206,6 +209,7 @@ class Coordinator:
     def __init__(self, journal, plan, registry, space):
         self.journal, self.plan, self.registry, self.space = journal, plan, registry, space
         self.session = journal.session
+        self.call_locks = {}
         self.cfg = journal.snapshot["options"]["team"]
         self.agents = {n["id"]: n["agent"] for n in self.cfg["nodes"]}
         self.tasks = {t.task_id: t for t in ordered_tasks(plan)}
@@ -285,7 +289,8 @@ class Coordinator:
             from ..office.tools import signature
             if self.space.allowed.get(t.task_id) != signature(t.tool, t.params):
                 raise PermissionError("MCP 调用与批准参数不一致")
-            return await bridge.invoke(t, self.cfg)
+            from .guard import invoke
+            return await invoke(self, t)
         if t.tool == "review":
             return await self.review(parents)
         if t.tool == "analyze":
@@ -325,6 +330,7 @@ class Coordinator:
         active = set()
         try:
             while pending or active:
+                await loop.adapt(self, pending)
                 for t in pending.copy():
                     if len(active) >= self.cfg["parallelism"]:
                         break
@@ -349,6 +355,8 @@ class Coordinator:
 
     async def rework(self, verdict):
         """Only an approved leaf analysis may be repeated without graph changes."""
+        if self.cfg.get("closed_loop"):
+            return await loop.repair(self,verdict)
         from .planning import assess
         snap = self.journal.snapshot
         candidates = [t for t in self.tasks.values() if t.tool == "analyze" and not any(
@@ -385,7 +393,16 @@ class Coordinator:
                 verdict = await assess(self)
                 if not verdict["passed"] and self.cfg.get("auto_rework"):
                     verdict = await self.rework(verdict)
-                self.tasks["final_review"].result["semantic"] = verdict
+                final = self.tasks["final_review"]
+                if final.result is None:
+                    final.result = {"success":False}
+                if self.cfg.get("closed_loop"):
+                    checks = loop.evaluate(self)
+                    checks["semantic"] = verdict["passed"]
+                    final.result["checks"] = checks
+                    if not all(checks.values()) and verdict["passed"]:
+                        verdict = dict(passed=False,reason="完成标准未全部满足")
+                final.result["semantic"] = verdict
                 await self.emit(self.tasks["final_review"], "semantic_review", verdict=verdict)
                 if not verdict["passed"]:
                     failures["semantic_review"] = verdict["reason"]
@@ -408,6 +425,10 @@ class Coordinator:
         reuse = self.journal.snapshot["options"]["reuse"]
         self.session.result = dict(nodes=results, budget=self.usage, artifacts=outputs,
                                    sources=reuse.get("sources", []), skill=reuse.get("skill"))
+        if self.cfg.get("closed_loop"):
+            self.session.result.update(contract=self.cfg["contract"],
+                checks=(self.tasks["final_review"].result or {}).get("checks",{}),
+                batch=self.journal.snapshot.get("repair_batch"))
         answer = "团队任务完成，审查通过" if ok else ("团队执行超时" if status == SessionStatus.TIMEOUT
                                                   else "团队任务失败：" + "，".join(
                                                       f"{t.task_id} {t.error['message']}"

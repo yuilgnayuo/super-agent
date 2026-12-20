@@ -86,7 +86,7 @@ async def release(conn, sid, snapshot):
 
 
 async def listing(store, wid, sid=None, ids=None, offset=0, limit=100, *, internal_sid=None):
-    query = sa.select(*INFO).where(files.c.workspace == wid, visible(internal_sid))
+    query = sa.select(*INFO).where(files.c.workspace == wid, visible(internal_sid), ~files.c.name.startswith("."))
     if sid:
         query = query.where(files.c.session_id == sid)
     if ids is not None:
@@ -137,11 +137,16 @@ async def publish(store, wid, name, body, *, sid=None, owner=None, task_id=None)
             plan_id = plan["plan_id"]
             if not any(t["task_id"] == task_id and t["status"] == "running" for t in plan["tasks"]):
                 raise PermissionError("产物必须关联当前执行步骤")
-            if await conn.scalar(sa.select(files.c.id).where(
-                    files.c.session_id == sid, files.c.name == name)):
-                raise Conflict("同一任务内不可重复生成同名文件")
+            old = await conn.scalar(sa.select(files.c.id).where(
+                    files.c.session_id == sid, files.c.name == name))
+            if old:
+                if (snapshot.get("replace_drafts",{}).get(name)!=old or
+                    await conn.scalar(sa.select(releases.c.artifact_id).where(releases.c.artifact_id==old))):
+                    raise Conflict("同一任务内不可重复生成同名文件")
         previous = await conn.scalar(sa.select(sa.func.max(files.c.version)).where(
             files.c.workspace == wid, files.c.name == name))
+        if sid and old:
+            await conn.execute(files.update().where(files.c.id==old).values(name=".retired_"+old))
         row = dict(plan_id=plan_id, task_id=task_id, id="art_" + uuid.uuid4().hex, workspace=wid, name=name, session_id=sid,
                    version=(previous or 0) + 1, digest=digest(body), size=len(body),
                    created=datetime.now(timezone.utc).isoformat())

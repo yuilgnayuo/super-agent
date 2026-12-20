@@ -20,9 +20,22 @@ from examples.gpt_gateway import configure
 from examples.verify_phase6 import check
 
 
-def crash_worker():
+def crash_worker(phase8=False):
     from agent.runtime.worker import Journal, standalone
 
+    if phase8:
+        from agent.runtime import budget, team
+        real = team.complete
+        injected = False
+
+        async def once(model, prompt, limit):
+            nonlocal injected
+            if not injected and budget.current.get().journal.session_id == os.environ["INTERRUPT_JOB"]:
+                injected = True
+                raise ConnectionError("QA injected connection failure")
+            return await real(model,prompt,limit)
+
+        team.complete = once
     original = Journal.publish
 
     async def intercept(self, payload):
@@ -40,7 +53,7 @@ def crash_worker():
     asyncio.run(standalone())
 
 
-def exercise(c, out, url, schema, processes):
+def exercise(c, out, url, schema, processes, phase8=False):
     def post(path, **body):
         return c.post(path, json=body).raise_for_status().json()
 
@@ -84,6 +97,8 @@ def exercise(c, out, url, schema, processes):
         "用 present-files 选中这三个文件。单位均为元。信息充分，直接规划。",
         team=dict(
             autonomous=True,
+            closed_loop=phase8,
+            tiered_approval=phase8,
             analysis_rounds=2,
             cross_review=True,
             auto_rework=True,
@@ -96,7 +111,8 @@ def exercise(c, out, url, schema, processes):
     sid = job["session_id"]
     path = "/api/v1/sessions/" + sid
     os.environ["INTERRUPT_JOB"] = sid
-    worker = subprocess.Popen([sys.executable, "-B", "-m", "examples.verify_phase7", "interrupt"])
+    module = "examples.verify_phase8" if phase8 else "examples.verify_phase7"
+    worker = subprocess.Popen([sys.executable,"-B","-m",module,"interrupt"])
     processes.append(worker)
     cursor = 0
     restarted = False
@@ -186,10 +202,19 @@ def exercise(c, out, url, schema, processes):
         (out / name).write_bytes(raw)
     db = asyncio.run(check(url, schema, sid))
     assert db["seq"] == db["events"] == cursor and db["released"] == 3
+    if phase8:
+        from agent.runtime.evaluation import score
+        expected = dict(closed_loop=True,files=["weekly.xlsx","weekly.docx","weekly.pptx"],
+                        events=["failover","dag_adjusted","reused"],contains=["390","380","50"],
+                        max_tokens=110000,max_cost_microusd=330000)
+        (out/"manifest.json").write_text(json.dumps([dict(record=sid+".json",expected=expected)]),encoding="utf8")
+        evaluation = score(evidence,expected)
+        assert evaluation["passed"],evaluation
+        assert calls[0]["status"]=="unknown" and calls[1]["model"]!=calls[0]["model"]
     print("QA PASS", db, state["final_answer"], flush=True)
 
 
-def run():
+def run(phase8=False):
     import getpass
 
     from sqlalchemy import URL
@@ -199,12 +224,13 @@ def run():
     url = URL.create(
         "postgresql",
         host=os.environ["QA_HOST"],
+        port=int(os.environ.get("QA_PORT","5432")),
         database="qa",
         username=os.environ["QA_USER"],
         password=getpass.getpass("Database password: "),
     ).render_as_string(hide_password=False)
     asyncio.run(check(url, schema))
-    out = Path("../验收-第七阶段")
+    out = Path("../验收-第八阶段" if phase8 else "../验收-第七阶段")
     out.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "mcp.json"
@@ -236,6 +262,9 @@ def run():
                 }
             ),
         )
+        if phase8:
+            os.environ["TEAM_FALLBACKS"]=json.dumps({"plan":[{"model":"gpt-6.2-sol","rate":1}]})
+            os.environ["AGENT_AUTO_READ"]="1"
         procs = []
         try:
             for command in [["uvicorn", "agent.api.main:app", "--port", "18377", "--no-access-log"]]:
@@ -248,7 +277,7 @@ def run():
                             break
                     except httpx.ConnectError:
                         time.sleep(0.3)
-                exercise(c, out, url, schema, procs)
+                exercise(c, out, url, schema, procs, phase8)
         finally:
             for p in procs:
                 p.terminate()

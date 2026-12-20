@@ -229,6 +229,8 @@ async def create_session(request: CreateSessionRequest, http: Request):
     options.update(inputs=inputs, steps=actions, reuse=reuse, limits=limits(request))
     if request.team:
         team = request.team
+        if team.closed_loop and not team.autonomous:
+            raise Invalid("自主闭环需要开启 autonomous")
         if request.budget:
             if request.budget.max_cost_microusd is None:
                 raise Invalid("团队预算需要费用限额")
@@ -471,6 +473,12 @@ async def run_session(session: Session, streamer: SSEStreamer, *,
             ordered_tasks(plan)
             if session.workspace and not plan.tasks:
                 raise ValueError("未生成可执行的工作区计划，请提供明确步骤或配置模型")
+            if session.workspace and (streamer.snapshot["options"].get("team") or {}).get("approval")=="automatic":
+                from ..runtime.loop import approve
+                approve(plan,session)
+                streamer.bind_plan(plan)
+                return await streamer.emit_message_chunk("只读计划按策略自动批准",
+                    dict(event="auto_approved",plan_id=plan.plan_id),is_final=True)
             session.status = SessionStatus.WAITING_APPROVAL
             await streamer.emit_thought_chunk(
                 "已生成执行计划，等待批准，不会执行工具。"

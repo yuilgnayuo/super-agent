@@ -106,6 +106,14 @@ async def execute(store, claim, runner, registry):
                             task.status = TaskStatus.FAILED
                             task.error = {"message": str(exc)}
                     continue
+            elif task.tool == "mcp" and snap["options"].get("team"):
+                from .guard import lookup
+                record = await lookup(store,sid,task.params,snap["options"]["team"])
+                if record and record["state"] != "done":
+                    await store.save(sid,owner,snap,"needs_review",
+                        state_event(sid,"needs_review","MCP 执行状态不明，禁止重复调用"))
+                    return
+                # Coordinator verifies the receipt against the approved call and required fields.
             elif task.tool in {"review", "analyze"} and snap["options"].get("team"):
                 pass
             elif task.tool not in SAFE_REPLAY:

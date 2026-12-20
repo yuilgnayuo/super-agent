@@ -38,6 +38,39 @@ def routes(team, default):
     return mapping
 
 
+def fallbacks(team, primary, default):
+    from ..library.catalog import Invalid
+    try:
+        data = json.loads(os.getenv("TEAM_FALLBACKS") or "{}")
+        if not isinstance(data, dict) or set(data) - {"plan","analysis","review","cross"}:
+            raise ValueError()
+        chains = {}
+        for role, items in data.items():
+            if not isinstance(items,list) or len(items)>2:
+                raise ValueError()
+            chains[role] = [Route.model_validate(x).model_dump() for x in items]
+        def models(role):
+            names = [primary.get(role,{}).get("model",default)] + [x["model"] for x in chains.get(role,[])]
+            if len(set(names)) != len(names):
+                raise ValueError()
+            return set(names)
+        for role in chains:
+            models(role)
+        if team.cross_review and models("review") & models("cross"):
+            raise ValueError()
+        return chains
+    except ValueError as exc:
+        raise Invalid("备用路由无效或交叉审查模型重叠") from exc
+
+
+def transient(error):
+    from openai import APIConnectionError
+    import httpx
+    status = getattr(error,"status_code",None)
+    return (isinstance(error,(TimeoutError,ConnectionError,APIConnectionError,httpx.TransportError))
+            or status in {408,429} or isinstance(status,int) and 500<=status<600)
+
+
 class BudgetError(ValueError):
     pass
 
@@ -54,7 +87,9 @@ def limits(request):
     except ValueError as exc:
         raise Invalid("模型费率配置错误") from exc
     model = os.getenv("LLM_MODEL", "grok-4.7")
-    return dict(**cfg.model_dump(), rate=rate, model=model, routes=routes(team, model) if team else {})
+    primary = routes(team,model) if team else {}
+    return dict(**cfg.model_dump(), rate=rate, model=model, routes=primary,
+                fallbacks=fallbacks(team,primary,model) if team else {})
 
 
 class Account:
@@ -79,8 +114,19 @@ class Account:
             await self.journal.emit_thought_chunk("复用模型检查点",
                 dict(phase="budget", event="reused", purpose=phase, model=model, step=step))
             return cache[key][0], 0
-        raw, cost = await self.charge(phase, prompt, limit,
-            lambda: team.complete(model, prompt, limit), route=route)
+        chain = [route, *self.cfg.get("fallbacks",{}).get(role,[])]
+        for pos, candidate in enumerate(chain):
+            model = candidate["model"]
+            try:
+                raw, cost = await self.charge(phase, prompt, limit,
+                    lambda: team.complete(model, prompt, limit), route=candidate)
+                break
+            except Exception as error:
+                if pos+1 == len(chain) or not transient(error):
+                    raise
+                await self.journal.emit_thought_chunk("模型暂不可用，切换备用模型",
+                    dict(phase="budget",event="failover",purpose=phase,model=model,
+                         fallback=chain[pos+1]["model"],reason=type(error).__name__))
         if isinstance(raw, str) and raw.strip() and len(raw) <= 32000:
             cache[key] = [raw, cost]
             await self.journal.emit_thought_chunk("保存模型检查点",

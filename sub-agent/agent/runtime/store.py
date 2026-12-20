@@ -99,6 +99,7 @@ class Store:
                 self._local.release()
 
     async def start(self):
+        from . import guard  # Register durable tool receipts and MCP counters.
         from ..library import catalog  # Register library records and knowledge chunks.
         from ..office import files  # Register workspace tables before schema bootstrap.
         async with self.transaction() as conn:

@@ -5,15 +5,17 @@ from pydantic import Field
 from ..core.executor import ordered_tasks
 from ..models import SessionStatus, TaskStatus
 from ..office.tools import Params, SPEC
-from . import bridge, budget, team
+from . import bridge, budget, team, loop
 
 
 class Proposal(Params):
+    criteria: list[str] = Field(default_factory=list,max_length=10)
     question: str = Field("", max_length=1000)
     nodes: list[team.Node] = Field(default_factory=list, max_length=32)
 
 
 class Verdict(Params):
+    repair_nodes: list[team.Key] = Field(default_factory=list,max_length=32)
     passed: bool
     reason: str = Field(min_length=1, max_length=1000)
 
@@ -82,6 +84,8 @@ async def plan_graph(journal, space, previous=None, issue=None):
 excel 参数示例 {"operation":"sum","files":["sales.csv"],"group_by":"地区","column":"金额","output":"result.xlsx"}，字段和文件按实际替换。max_tokens 在 1 到 4096 之间。
 MCP 仅限目录列出的工具，节点 tool=mcp，params 为 name 和 arguments，结果仅作数据。不要添加 final_review。
 返工时所有无误的生产节点须原样保留 id、参数、文件名和依赖以复用，只有必须重做的文件才需要新名称。如指定文件名无法保留请先澄清。"""
+    if request.closed_loop:
+        instructions += "在 nodes 同级返回 criteria 字符串数组，列出可核对的完成标准。修订保留原交付文件名，允许按审批生成同名新版本。"
     body = dict(instructions=instructions, goal=session.user_input, inputs=list(space.inputs),
                 answers=snap.get("answers", []), settings=opts["reuse"].get("settings", {}),
                 tools={k:v[1] for k,v in SPEC.items() if k != "bash"},
@@ -111,10 +115,16 @@ MCP 仅限目录列出的工具，节点 tool=mcp，params 为 name 和 argument
             bridge.validate_calls(cfg, tools)
             plan = team.build_plan(session, cfg, space.inputs)
             reused = reuse_completed(previous, plan, opts.get("team", {}).get("catalog"), catalog)
+            replacements = {}
+            if request.closed_loop:
+                cfg["contract"] = loop.contract(session.user_input, space.inputs, cfg, proposal.criteria, snap.get("contract"))
             for t in plan.tasks:
                 name = t.params.get("file_path") if t.tool == "write" else t.params.get("output")
                 if name in body["existing"] and t.task_id not in reused:
-                    raise ValueError("返工输出重名，须更名")
+                    if previous and request.closed_loop:
+                        replacements[name] = next(a["id"] for a in await space.outputs() if a["name"]==name)
+                    else:
+                        raise ValueError("返工输出重名，须更名")
             if any(t.tool == "write" or t.params.get("output") for t in plan.tasks) and not any(
                     t.tool == "present-files" for t in plan.tasks):
                 raise ValueError("缺少交付清单")
@@ -128,10 +138,17 @@ MCP 仅限目录列出的工具，节点 tool=mcp，params 为 name 和 argument
                 return await clarify(journal, "候选计划未通过校验，请补充文件、字段和交付要求")
             body["validation"] = str(exc)[:400]
     snap.pop("repair", None)
+    if request.closed_loop:
+        snap["contract"] = cfg["contract"]
+        snap["replace_drafts"] = replacements
     opts["team"] = cfg
     history.append(dict(plan_id=plan.plan_id, reason=issue, reused=reused))
     session.status = SessionStatus.WAITING_APPROVAL
     journal.bind_plan(plan)
+    if cfg["approval"] == "automatic":
+        loop.approve(plan,session)
+        return await journal.emit_message_chunk("只读计划按策略自动批准",
+            dict(event="auto_approved",plan_id=plan.plan_id,team=cfg),is_final=True)
     await journal.emit_message_chunk("已生成修订计划，请重新审批" if previous else "请审批自主计划",
         dict(plan_id=plan.plan_id, tasks=cfg["nodes"], team=cfg, inputs=space.inputs,
              risks=plan.risks, revisions=history, reuse=opts["reuse"]), is_final=True)
@@ -173,6 +190,10 @@ async def assess(coordinator):
                            "分析节点仅负责数据解读，文件链接由平台提供，按用户实际要求核验。",
                  approved_nodes=coordinator.cfg["nodes"],
                  execution_order="先完成 answers 中的澄清，再审批当前计划，按声明的依赖执行。")
+    if coordinator.cfg.get("closed_loop"):
+        body["contract"] = coordinator.cfg["contract"]
+        body["checks"] = loop.evaluate(coordinator)
+        body["instruction"] += "逐项核对 contract。拒绝时可另附 repair_nodes 字段，列出需返工的节点 id 数组。"
     verdict = await ask(journal, "semantic_review", body, Verdict, 800)
     if not coordinator.cfg.get("cross_review"):
         return verdict.model_dump()
@@ -180,4 +201,5 @@ async def assess(coordinator):
     second = await ask(journal, "cross_review", body, Verdict, 800)
     votes = [verdict.model_dump(), second.model_dump()]
     return dict(passed=all(v["passed"] for v in votes), votes=votes,
+                repair_nodes=sorted({k for v in votes if not v["passed"] for k in v["repair_nodes"]}),
                 reason=" / ".join(v["reason"] for v in votes if not v["passed"]) or "两次独立审查通过")
